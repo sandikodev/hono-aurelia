@@ -81,7 +81,18 @@
         <h2 class="audit-stream-title">Real-Time Audit &amp; Deployment Trail</h2>
         <span class="section-badge">Live Event Stream</span>
       </div>
-      <div repeat.for="item of activity" class="comment-item" style="padding: 1rem 0;">
+      <div class="audit-controls">
+        <label for="audit-filter">Filter</label>
+        <select id="audit-filter" class="form-input" value.bind="filter" aria-label="Filter audit events">
+          <option value="all">All events</option>
+          <option value="post">Posts</option>
+          <option value="like">Likes</option>
+          <option value="comment">Comments</option>
+        </select>
+        <span class="section-badge" data-live-status>${liveStatus}</span>
+        <span class="section-badge" data-deferred-status>${deferredStatus}</span>
+      </div>
+      <div repeat.for="item of visibleActivity" class="comment-item" style="padding: 1rem 0;">
         <div class="comment-author">
           <div style="display: flex; align-items: center; gap: 0.65rem;">
             <span class="audit-pill ${getPillClass(item.type)}">

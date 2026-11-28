@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'bun:test';
 import { DI } from 'aurelia';
-import { app } from '../src/index';
+import { app, telemetryDiagnostics } from '../src/index';
 import { initialPosts, dashboardStats, activityStream } from './fixtures';
 import { createFakeD1 } from './fake-d1';
 import { PostService } from '../src/services/post-service';
@@ -8,6 +8,7 @@ import { DashboardService } from '../src/services/dashboard-service';
 import { HomePage } from '../src/pages/home';
 import { PostDetailPage } from '../src/pages/post-detail';
 import { DashboardPage } from '../src/pages/dashboard';
+import { deferredAuditControl } from '../src/pages/dashboard-stream';
 
 // The app has no built-in fixtures: tests inject explicit rows through a D1
 // binding, exactly as Cloudflare Workers do in production.
@@ -881,6 +882,224 @@ describe('Canonical Hono + Aurelia 2 SSR Fullstack Reference Test Suite', () => 
       const html = await res.text();
       expect(html).not.toContain('window.__HYDRATION__ =');
       expect(html).not.toContain('window.__DATA__ =');
+    });
+  });
+
+  // =========================================================================
+  // 9. defineEnv() Public/Private Boundary
+  // =========================================================================
+  describe('9. defineEnv() public/private configuration', () => {
+    it('publishes the default PUBLIC_APP_TITLE without exposing TELEMETRY_TOKEN', async () => {
+      const health = await request('http://localhost:3000/health');
+      expect(health.headers.get('X-App-Title')).toBe('Hono + Aurelia 2 SSR');
+
+      const res = await request('http://localhost:3000/dashboard?token=test-token', {
+        headers: { Accept: 'text/html' },
+      });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).not.toContain('test-token');
+    });
+
+    it('honours a per-request PUBLIC_APP_TITLE override', async () => {
+      const res = await request('http://localhost:3000/health', {}, {
+        PUBLIC_APP_TITLE: 'Ops Console',
+      });
+      expect(res.headers.get('X-App-Title')).toBe('Ops Console');
+    });
+  });
+
+  // =========================================================================
+  // 10. SSE Telemetry Stream (aureliaStream)
+  // =========================================================================
+  describe('10. GET /api/dashboard/stream', () => {
+    it('fails closed with 503 when no telemetry token is configured', async () => {
+      const res = await request(
+        'http://localhost:3000/api/dashboard/stream?token=test-token',
+        {},
+        { TELEMETRY_TOKEN: undefined }
+      );
+      expect(res.status).toBe(503);
+      const json = (await res.json()) as { error: string };
+      expect(json.error).toBe('Service Unavailable');
+    });
+
+    it('fails closed with 401 when the token is missing or invalid', async () => {
+      const missing = await request('http://localhost:3000/api/dashboard/stream');
+      expect(missing.status).toBe(401);
+
+      const invalid = await request('http://localhost:3000/api/dashboard/stream?token=wrong');
+      expect(invalid.status).toBe(401);
+    });
+
+    it('emits framed snapshot events, ids, and keep-alive comments', async () => {
+      const controller = new AbortController();
+      const res = await request(
+        'http://localhost:3000/api/dashboard/stream?token=test-token&intervalMs=50&heartbeatMs=40',
+        { signal: controller.signal }
+      );
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/event-stream');
+      expect(res.headers.get('cache-control')).toContain('no-cache');
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let text = '';
+      for (let i = 0; i < 12; i++) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        text += decoder.decode(value, { stream: true });
+        if (
+          (text.match(/event: snapshot/g) ?? []).length >= 2 &&
+          text.includes(': keep-alive')
+        ) {
+          break;
+        }
+      }
+
+      controller.abort();
+      for (let i = 0; i < 4; i++) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+
+      expect(text).toContain('event: snapshot');
+      expect(text).toContain('id: 1');
+      expect(text).toMatch(/data: \{"sequence":1,"generatedAt":/);
+      expect(text).toContain('"activityCount":');
+      expect(text).toContain(': keep-alive');
+    });
+
+    it('disposes the snapshot generator when the client aborts', async () => {
+      const before = telemetryDiagnostics.cleanups;
+      const controller = new AbortController();
+      const res = await request(
+        'http://localhost:3000/api/dashboard/stream?token=test-token&intervalMs=200',
+        { signal: controller.signal }
+      );
+      const reader = res.body!.getReader();
+      const first = await reader.read();
+      expect(first.done).toBe(false);
+
+      controller.abort();
+      for (let i = 0; i < 4; i++) {
+        const { done } = await reader.read();
+        if (done) break;
+      }
+      // The generator resumes through iterator.return() on a microtask.
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      expect(telemetryDiagnostics.cleanups).toBeGreaterThan(before);
+    });
+  });
+
+  // =========================================================================
+  // 11. Opt-in Deferred Dashboard Streaming
+  // =========================================================================
+  describe('11. Deferred dashboard streaming', () => {
+    it('keeps GET /dashboard free of deferred audit chunks', async () => {
+      const res = await request('http://localhost:3000/dashboard?token=test-token', {
+        headers: { Accept: 'text/html' },
+      });
+      expect(res.status).toBe(200);
+      const html = await res.text();
+      expect(html).toContain('"component":"dashboard-page"');
+      expect(html).not.toContain('data-au-deferred=');
+      expect(html).toContain('Published new SSR architecture guide');
+    });
+
+    it('streams the audit chunk after the shell on /dashboard/stream', async () => {
+      const res = await request('http://localhost:3000/dashboard/stream?token=test-token', {
+        headers: { Accept: 'text/html' },
+      });
+      expect(res.status).toBe(200);
+      expect(res.headers.get('content-type')).toContain('text/html');
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let early = '';
+      for (let i = 0; i < 3; i++) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        early += decoder.decode(value, { stream: true });
+      }
+
+      expect(early).toContain('<title>Telemetry Dashboard (Streamed) - Aurelia 2 SSR</title>');
+      expect(early).toContain('"component":"dashboard-stream-page"');
+      expect(early).toContain('["$p","d1"]');
+      expect(early).not.toContain('data-au-deferred=');
+
+      deferredAuditControl.release();
+      let tail = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        tail += decoder.decode(value, { stream: true });
+      }
+
+      expect(tail).toContain('data-au-deferred="d1"');
+      expect(tail).toContain('Published new SSR architecture guide');
+      expect(tail).toContain('</body>');
+    });
+
+    it('supports /dashboard?stream=1 as an alias', async () => {
+      const res = await request('http://localhost:3000/dashboard?stream=1&token=test-token', {
+        headers: { Accept: 'text/html' },
+      });
+      expect(res.status).toBe(200);
+
+      const reader = res.body!.getReader();
+      const decoder = new TextDecoder();
+      let early = '';
+      for (let i = 0; i < 3; i++) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        early += decoder.decode(value, { stream: true });
+      }
+      expect(early).toContain('"component":"dashboard-stream-page"');
+      expect(early).toContain('["$p","d1"]');
+
+      deferredAuditControl.release();
+      while (!(await reader.read()).done) {
+        // Drain the deferred tail.
+      }
+    });
+  });
+
+  // =========================================================================
+  // 12. HistorySnapshotHook Filter State & Live Snapshot Application
+  // =========================================================================
+  describe('12. Dashboard client-state hooks', () => {
+    it('captures and restores the dashboard filter', () => {
+      const vm = DI.createContainer().get(DashboardPage);
+      vm.activity = [...activityStream];
+      vm.filter = 'like';
+
+      const captured = vm.snapshot.capture();
+      expect(captured).toEqual({ filter: 'like' });
+
+      vm.filter = 'all';
+      expect(vm.visibleActivity.length).toBe(activityStream.length);
+
+      vm.snapshot.restore(captured);
+      expect(vm.filter).toBe('like');
+      expect(vm.visibleActivity.length).toBe(
+        activityStream.filter((item) => item.type === 'like').length
+      );
+    });
+
+    it('applies live stream snapshots to the view model', () => {
+      const vm = DI.createContainer().get(DashboardPage);
+      vm.applyLiveSnapshot({
+        sequence: 7,
+        generatedAt: '2026-01-01T00:00:00.000Z',
+        stats: dashboardStats,
+        activityCount: activityStream.length,
+      });
+
+      expect(vm.liveStatus).toContain('Snapshot 7');
+      expect(vm.liveStatus).toContain('2026-01-01T00:00:00.000Z');
     });
   });
 });
